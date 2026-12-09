@@ -35,6 +35,8 @@ res = {"type": "result", "subtype": "success", "is_error": False, "result": "pla
        "stop_reason": "end_turn"}
 if mode == "tool":
     res["structured_output"] = {"tool_calls": [{"name": "search", "arguments": {"q": "x"}}]}
+elif mode == "noname":
+    res["structured_output"] = {"tool_calls": [{"arguments": {}}]}
 elif mode == "answer":
     res["structured_output"] = {"tool_calls": [], "answer": "from tools"}
 elif mode == "json":
@@ -228,6 +230,15 @@ class Translate(Saved, unittest.TestCase):
                 srv.shutdown(); srv.server_close()
         self.assertEqual(got, [], "the token must never follow a redirect")
 
+    def test_upstream_redirect_and_malformed_results_are_502(self):
+        e = c._upstream_error(302, "", paid=False)
+        self.assertEqual((e.status, e.payload["error"]["code"]), (502, "upstream_redirect_refused"))
+        c.access_token = lambda **k: "t"
+        bad = {"type": "response.completed", "response": {"status": "completed", "output": ["junk"]}}
+        with self.assertRaises(c.UpstreamError) as cm:
+            self.run_stream([bad])
+        self.assertEqual(cm.exception.status, 502)
+
     def test_upstream_must_be_https(self):
         c._check_upstream("https://api.openai.com/v1/responses")
         c._check_upstream("http://127.0.0.1:9/x")
@@ -339,6 +350,13 @@ class ClaudeRoute(Saved, unittest.TestCase):
         self.assertEqual(res["text"], "plain answer")
         self.assertNotIn("--json-schema", self.last_call()["argv"])
 
+    def test_malformed_tool_call_from_cli_is_502(self):
+        os.environ["FAKE_CLAUDE_MODE"] = "noname"
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}]
+        with self.assertRaises(c.UpstreamError) as cm:
+            c.claude_complete({"model": "m", "messages": [{"role": "user", "content": "x"}], "tools": tools}, lambda t: None)
+        self.assertEqual(cm.exception.status, 502)
+
     def test_cli_error_text_is_not_sent_to_the_caller(self):
         os.environ["FAKE_CLAUDE_MODE"] = "garbage"
         with self.assertRaises(c.UpstreamError) as cm:
@@ -399,6 +417,17 @@ class MeterSwitch(Saved, unittest.TestCase):
                     used if used != "NaN" else "NaN", read_at if read_at else time.time()))
             self.assertEqual(c.current_route()[0], "paid", (used, read_at))
         self.reading(10); self.assertEqual(c.current_route()[0], "plan")
+        for reset in ([1], {"a": 1}, "", True):
+            self.reading(10, reset=reset)
+            self.assertEqual(c.current_route()[0], "paid", reset)
+
+    def test_nan_reset_cannot_break_the_latch(self):
+        with open(c.METER_FILE, "w") as f:
+            f.write('{"used": 90, "reset_at": NaN, "read_at": %s}' % time.time())
+        self.assertEqual(c.current_route()[0], "paid")
+        with open(c.METER_FILE, "w") as f:
+            f.write('{"used": 5, "reset_at": NaN, "read_at": %s}' % time.time())
+        self.assertEqual(c.current_route()[0], "paid")
 
     def test_no_paid_key_or_claude_never_switches(self):
         c.PAID_KEY = ""
@@ -512,7 +541,7 @@ class Server(unittest.TestCase):
             pass
         s.close()
         self.assertLess(time.time() - t0, 7.5, "a dribbling request must be cut off after READ_SECONDS")
-        self.assertEqual(data, b"")
+        self.assertTrue(data == b"" or data.startswith(b"HTTP/1.1 408"), data)
 
     def test_transfer_encoding_and_deep_json_are_400(self):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
@@ -521,6 +550,11 @@ class Server(unittest.TestCase):
         self.assertIn(b" 400 ", s.recv(200))
         s.close()
         self.assertEqual(self.status_of(None, raw=b"[" * 200000), 400)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test-key-0123456789\r\n"
+                  b"Content-Length: 1_0\r\n\r\n{}")
+        self.assertIn(b" 411 ", s.recv(200))
+        s.close()
 
     def test_health_shows_detail_only_with_the_key(self):
         with urllib.request.urlopen("http://127.0.0.1:%d/health" % self.port, timeout=30) as r:

@@ -341,6 +341,8 @@ def _upstream_error(status, raw, paid):
         detail = j.get("detail") if isinstance(j, dict) else None
         err = {"message": detail or str(j)[:500], "type": "upstream_error", "code": "upstream_%s" % status}
     code = err.get("code")
+    if status < 400:
+        return _err(502, "the upstream answered with a redirect, which is never followed", "upstream_redirect_refused")
     if code in CODE_STATUS:
         status = CODE_STATUS[code]
     elif status in (401, 403):
@@ -396,8 +398,12 @@ def call_responses(rbody, on_event, paid=False):
     if final.get("status") == "failed":
         err = final.get("error") or {}
         raise UpstreamError(CODE_STATUS.get(err.get("code"), 502), {"error": err})
+    if not isinstance(final, dict) or not isinstance(final.get("output") or [], list):
+        raise _err(502, "unreadable upstream response", "upstream_bad_response")
     text, refusal, calls = "", "", []
     for item in final.get("output") or []:
+        if not isinstance(item, dict):
+            raise _err(502, "unreadable upstream response", "upstream_bad_response")
         if item.get("type") == "message":
             for c in item.get("content") or []:
                 if c.get("type") == "output_text":
@@ -572,7 +578,7 @@ def _claude_env():
 
 def _claude_failure(res):
     detail = str(res.get("result") or res.get("subtype") or "error")[:300]
-    log.warning("claude cli error: api_status=%s detail=%r", res.get("api_error_status"), detail)
+    log.warning("claude cli error: subtype=%s api_status=%s", _safe(res.get("subtype")), res.get("api_error_status"))
     api = res.get("api_error_status")
     low = detail.lower()
     msg = "the Claude Code CLI reported an error (see the connector log)"
@@ -636,7 +642,7 @@ def claude_complete(body, on_text, on_refusal=None, paid=False):
         if not isinstance(res, dict):
             raise ValueError
     except ValueError:
-        log.warning("claude cli gave no JSON (exit %s): %r", p.returncode, (p.stderr or p.stdout or "")[-300:])
+        log.warning("claude cli gave no JSON (exit %s); run `claude -p hello` as this user to see why", p.returncode)
         raise _err(502, "the Claude Code CLI gave no result (exit %s, see the connector log)" % p.returncode,
                    "claude_cli_failed")
     if res.get("is_error") or res.get("subtype") != "success":
@@ -644,9 +650,11 @@ def claude_complete(body, on_text, on_refusal=None, paid=False):
     so = res.get("structured_output")
     calls, text = [], ""
     if tools:
-        if not isinstance(so, dict):
+        if not isinstance(so, dict) or not isinstance(so.get("tool_calls") or [], list):
             raise _err(502, "Claude Code CLI returned no structured output for a tool request", "claude_cli_no_structure")
         for c in so.get("tool_calls") or []:
+            if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c["name"]:
+                raise _err(502, "Claude Code CLI returned a malformed function call", "claude_cli_no_structure")
             calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                           "function": {"name": c["name"], "arguments": json.dumps(c.get("arguments") or {})}})
         if not calls:
@@ -748,9 +756,11 @@ def _reading(now):
         return None, None, "plan usage reading is dated in the future (read_at must be Unix seconds)"
     if now - read_at > STALE_SECONDS:
         return None, None, "plan usage reading is stale"
-    if u.get("reset_at") is None:
-        return None, None, "plan usage reading has no reset_at"
-    return used, u["reset_at"], None
+    reset_at = u.get("reset_at")
+    if isinstance(reset_at, bool) or not (
+            (isinstance(reset_at, (int, float)) and math.isfinite(reset_at)) or (isinstance(reset_at, str) and reset_at)):
+        return None, None, "plan usage reading malformed (reset_at must be a finite number or a non-empty string)"
+    return used, reset_at, None
 
 
 def current_route(now=None):
@@ -820,7 +830,7 @@ def health(detail):
     or changed: no CLI process, no route change, no route hook."""
     if PROVIDER == "claude":
         st = claude_status(refresh=detail)
-        ok = st.get("signed_in") is not False
+        ok = st.get("signed_in")  # None until a keyed health check or request has run
         body = {"ok": ok, "provider": "claude", **st, "route": "plan"}
     else:
         try:
@@ -834,7 +844,7 @@ def health(detail):
             r = _load(ROUTE_FILE, {})
             route, why = (r.get("route", "plan"), r.get("why")) if isinstance(r, dict) else ("plan", None)
         body = {"ok": ok, "provider": "chatgpt", "route": route, "why": why, "paid_ready": bool(PAID_KEY)}
-    return (200 if body["ok"] else 503), (body if detail else {"ok": body["ok"]})
+    return (503 if body["ok"] is False else 200), (body if detail else {"ok": body["ok"]})
 
 
 # ================================================================ HTTP server
@@ -849,6 +859,10 @@ class Handler(BaseHTTPRequestHandler):
         self._deadline.start()
 
     def _too_slow(self):
+        try:
+            self.connection.sendall(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except OSError:
+            pass
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -903,13 +917,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": {"message": "bad key", "type": "auth"}})
         if self.path.rstrip("/") != "/v1/chat/completions":
             return self._json(404, {"error": {"message": "only /v1/chat/completions is served"}})
-        if self.headers.get("Transfer-Encoding"):
+        if "Transfer-Encoding" in self.headers:
             self._arrived()
             return self._json(400, {"error": {"message": "Transfer-Encoding is not supported; send Content-Length",
                                               "type": "invalid_request_error"}})
+        cl = self.headers.get("Content-Length", "")
         try:
-            length = int(self.headers.get("Content-Length", ""))
+            if not re.fullmatch(r"[0-9]{1,12}", cl):
+                raise ValueError
+            length = int(cl)
         except ValueError:
+            self._arrived()
             return self._json(411, {"error": {"message": "Content-Length required", "type": "invalid_request_error"}})
         if length < 0 or length > MAX_BODY:
             self.close_connection = True
@@ -1024,6 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, *a, **k):
         self._slots = threading.BoundedSemaphore(max(1, MAX_CONNECTIONS))

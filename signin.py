@@ -169,7 +169,10 @@ def finish(callback=None):
         os.remove(p("pending.json"))
         sys.exit("that sign-in attempt is over 10 minutes old: run `signin.py start` again")
     if not callback:
-        callback = input("Paste the full 127.0.0.1:1455 address from the browser: ").strip()
+        try:
+            callback = input("Paste the full 127.0.0.1:1455 address from the browser: ").strip()
+        except EOFError:
+            sys.exit("no address entered: run `signin.py finish` in a terminal and paste the address when asked")
     qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(callback).query))
     if qs.get("state") != pend["state"]:
         sys.exit("state mismatch: start again with `signin.py start`")
@@ -199,21 +202,23 @@ def finish(callback=None):
               "nonce": claims.get("nonce") == pend["nonce"], "exp": claims.get("exp", 0) > time.time()}
     if not all(checks.values()):
         sys.exit("ID token checks failed: %s" % checks)
-    lock = creds_lock().__enter__()
-    if os.path.exists(p("creds.json")):
-        old = read("creds.json")
-        if old.get("subject") and old["subject"] != claims["sub"]:
-            lock.__exit__()
-            sys.exit("this is a different ChatGPT account from the saved one: move creds.json aside first")
+    with creds_lock():
+        if os.path.exists(p("creds.json")):
+            old = read("creds.json")
+            if old.get("subject") and old["subject"] != claims["sub"]:
+                sys.exit("this is a different ChatGPT account from the saved one: move creds.json aside first")
+        _save_signin(claims, client_id, tok, scopes)
+    os.remove(p("pending.json"))
+    print("signed in:", claims.get("email"), "| scopes:", " ".join(sorted(scopes)))
+
+
+def _save_signin(claims, client_id, tok, scopes):
     write_private("creds.json", {
         "email": claims.get("email"), "issuer": claims["iss"], "subject": claims["sub"],
         "client_id": client_id, "ext_agent_host_id": host_id(), "id_token": tok["id_token"],
         "access_token": tok["access_token"], "refresh_token": tok.get("refresh_token"),
         "token_type": tok.get("token_type", "Bearer"), "expires_in": tok.get("expires_in"),
         "scopes": scopes, "saved_at": time.time()})
-    lock.__exit__()
-    os.remove(p("pending.json"))
-    print("signed in:", claims.get("email"), "| scopes:", " ".join(sorted(scopes)))
 
 
 def signout():

@@ -164,7 +164,7 @@ The Claude provider needs the `claude` CLI and its sign-in, so the simplest setu
 - `reasoning_effort` (mapped to Claude Code's effort levels on the Claude route)
 - images in user messages, on the ChatGPT route only
 - `GET /v1/models` lists your plan's models on the ChatGPT route (an empty list on the Claude route)
-- `GET /health` answers `{"ok": true}` or `false` to anyone without doing any work, and with the key also checks and shows the provider, sign-in state and current route
+- `GET /health` answers `{"ok": ...}` to anyone without doing any work (on the Claude route it is `null` until a request with the key has checked the sign-in), and with the key also checks and shows the provider, sign-in state and current route
 
 Sampling settings such as `temperature`, `max_tokens`, `stop` and `parallel_tool_calls` are accepted and ignored, because neither plan route takes them. `n` must be 1. Any request field it doesn't recognise gets a 400, so nothing is dropped without you knowing.
 
@@ -173,8 +173,8 @@ Errors keep their meaning. A usage limit is 429, a sign-in that needs redoing is
 ## Security
 
 - Keep `CONNECTOR_KEY` secret and long. Anyone with it can spend your plan.
-- Keep the port on localhost or a private network. Never expose it publicly.
-- The connector never follows a redirect on a call that carries your sign-in or API key, and `CONNECTOR_UPSTREAM` must be https.
+- Keep the port on localhost or a private network. Never expose it publicly. It is built for one person's apps, and anyone who can reach the port can keep its connections busy even without the key.
+- The connector never follows a redirect on a call that carries your sign-in or API key, and `CONNECTOR_UPSTREAM` must be https (plain http is allowed only on the machine itself).
 - Sign-in files live in `CONNECTOR_HOME` with owner-only permissions. Don't commit them, copy them to other people or bake them into an image.
 - One person's plan, one person's use. Sharing a plan through this connector breaks both companies' terms.
 - If you think a ChatGPT sign-in has leaked, disconnect the app in [ChatGPT Settings](https://chatgpt.com/settings/usage) as well as running `signin.py signout`.
