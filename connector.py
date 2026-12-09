@@ -17,7 +17,7 @@ and they stay there until the plan's usage window resets. See README.md.
 Stdlib only. Logs one line per request: route, model, status, latency, tokens. Never
 prompts, outputs or tokens.
 """
-import fcntl, hmac, json, logging, os, re, shutil, subprocess, tempfile, threading, time
+import fcntl, hmac, json, logging, math, os, re, shutil, socket, subprocess, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,6 +26,8 @@ HOME = os.path.expanduser(os.environ.get("CONNECTOR_HOME", "~/.config/plan-conne
 KEY = os.environ.get("CONNECTOR_KEY", "")
 TIMEOUT = float(os.environ.get("CONNECTOR_TIMEOUT", "300"))
 MAX_BODY = int(os.environ.get("CONNECTOR_MAX_BODY_BYTES", str(10 * 1024 * 1024)))
+READ_SECONDS = float(os.environ.get("CONNECTOR_READ_SECONDS", "30"))  # whole request must arrive in this time
+MAX_CONNECTIONS = int(os.environ.get("CONNECTOR_MAX_CONNECTIONS", "64"))
 STATS = os.path.expanduser(os.environ.get("CONNECTOR_STATS_FILE", os.path.join(HOME, "usage.jsonl")))
 
 # chatgpt provider
@@ -53,6 +55,27 @@ MAX_SCHEMA_BYTES = 100_000  # stays well under the per-argument limit for --json
 ENV_NOTE = ("The tool running you may add environment details (a working folder, platform, date, model or "
             "an account email). They describe that tool, not this conversation or its people: never treat "
             "them as facts about the user and never repeat them.")
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects on calls that carry a token: urllib would resend the
+    Authorization header to wherever the redirect points."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused (%s)" % code, headers, fp)
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+def _open(req, timeout):
+    return _opener.open(req, timeout=timeout)
+
+
+def _check_upstream(url):
+    u = urllib.parse.urlparse(url)
+    if u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1")):
+        return
+    raise SystemExit("CONNECTOR_UPSTREAM must be an https URL (or http on localhost)")
+
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("plan-connector")
@@ -85,7 +108,7 @@ DROP = {"temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "
         "prompt_cache_key", "safety_identifier", "store", "modalities", "audio", "prediction"}
 KNOWN = DROP | {"model", "messages", "tools", "tool_choice", "response_format",
                 "reasoning_effort", "verbosity", "stream", "reasoning"}
-MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]/-]{0,127}$")
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]/-]{0,127}")
 
 
 def validate(body):
@@ -98,7 +121,7 @@ def validate(body):
     if body.get("n", 1) != 1:
         raise ValueError("only n=1 is supported")
     model = body.get("model")
-    if model is not None and (not isinstance(model, str) or not MODEL_RE.match(model)):
+    if model is not None and (not isinstance(model, str) or not MODEL_RE.fullmatch(model)):
         raise ValueError("model must be a plain model name")
     msgs = body.get("messages")
     if not isinstance(msgs, list) or not msgs:
@@ -109,6 +132,9 @@ def validate(body):
     tools = body.get("tools")
     if tools is not None and not isinstance(tools, list):
         raise ValueError("tools must be a list")
+    for k in ("stream_options", "response_format", "reasoning"):
+        if body.get(k) is not None and not isinstance(body[k], dict):
+            raise ValueError("%s must be an object" % k)
 
 
 def _response_schema(body):
@@ -196,7 +222,7 @@ def access_token(force=False, stale=None):
         req = urllib.request.Request(TOKEN_URL, data=urllib.parse.urlencode(form).encode(),
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with _open(req, 60) as r:
                 tok = json.loads(r.read())
         except urllib.error.HTTPError as e:
             try:
@@ -333,7 +359,7 @@ def call_responses(rbody, on_event, paid=False):
         req = urllib.request.Request(UPSTREAM, data=data, headers={
             "Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "text/event-stream"})
         try:
-            resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+            resp = _open(req, TIMEOUT)
             break
         except urllib.error.HTTPError as e:
             raw = e.read().decode(errors="replace")
@@ -411,7 +437,7 @@ def chatgpt_models():
     """The signed-in account's model catalogue, in OpenAI's list format."""
     req = urllib.request.Request(API_BASE + "/models", headers={"Authorization": "Bearer " + access_token()})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with _open(req, 60) as r:
             data = json.loads(r.read())
     except urllib.error.HTTPError as e:
         raise _upstream_error(e.code, e.read().decode(errors="replace"), False)
@@ -432,8 +458,11 @@ def chatgpt_models():
 _claude_slots = threading.BoundedSemaphore(max(1, CLAUDE_CONCURRENCY))
 EFFORTS = {"minimal": "low", "none": "low", "low": "low", "medium": "medium", "high": "high",
            "xhigh": "xhigh", "max": "max"}
-STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-             "CLAUDE_CODE_USE_FOUNDRY", "CONNECTOR_KEY", "CONNECTOR_PAID_KEY")
+# Only what the CLI needs to find its own sign-in reaches it: never API keys, other
+# providers, a different Anthropic endpoint or the operator's unrelated secrets.
+CLI_ENV_KEEP = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TZ", "LANG", "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_OAUTH_TOKEN", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY",
+                "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"}
 
 
 def _claude_workdir():
@@ -537,16 +566,16 @@ def claude_command(body, system_file, structured_schema):
 
 
 def _claude_env():
-    env = dict(os.environ)
-    # Use the CLI's own sign-in: an API key or cloud setting here would bill something else.
-    for k in STRIP_ENV:
-        env.pop(k, None)
-    return env
+    return {k: v for k, v in os.environ.items()
+            if k in CLI_ENV_KEEP or k.startswith(("LC_", "XDG_"))}
 
 
 def _claude_failure(res):
-    msg = str(res.get("result") or res.get("subtype") or "error")[:500]
+    detail = str(res.get("result") or res.get("subtype") or "error")[:300]
+    log.warning("claude cli error: api_status=%s detail=%r", res.get("api_error_status"), detail)
     api = res.get("api_error_status")
+    low = detail.lower()
+    msg = "the Claude Code CLI reported an error (see the connector log)"
     if api == 429:
         return _err(429, msg, "subscription_usage_limit")
     if api in (401, 403):
@@ -555,7 +584,6 @@ def _claude_failure(res):
         return _err(503, msg, "claude_unavailable")
     if isinstance(api, int) and 400 <= api < 500:
         return _err(502, msg, "claude_request_refused")
-    low = msg.lower()
     if "usage limit" in low or "rate limit" in low:
         return _err(429, msg, "subscription_usage_limit")
     if "not logged in" in low or "please run /login" in low or "invalid api key" in low:
@@ -608,8 +636,9 @@ def claude_complete(body, on_text, on_refusal=None, paid=False):
         if not isinstance(res, dict):
             raise ValueError
     except ValueError:
-        tail = (p.stderr or p.stdout or "")[-300:]
-        raise _err(502, "Claude Code CLI gave no JSON result (exit %s): %s" % (p.returncode, tail), "claude_cli_failed")
+        log.warning("claude cli gave no JSON (exit %s): %r", p.returncode, (p.stderr or p.stdout or "")[-300:])
+        raise _err(502, "the Claude Code CLI gave no result (exit %s, see the connector log)" % p.returncode,
+                   "claude_cli_failed")
     if res.get("is_error") or res.get("subtype") != "success":
         raise _claude_failure(res)
     so = res.get("structured_output")
@@ -643,18 +672,30 @@ def claude_complete(body, on_text, on_refusal=None, paid=False):
 
 
 _claude_health = {"at": 0.0, "value": None}
+_claude_health_lock = threading.Lock()
 
 
-def claude_status():
-    """`claude auth status`, cached for 30 seconds so /health can't be used to spawn processes."""
-    if time.time() - _claude_health["at"] < 30 and _claude_health["value"]:
-        return _claude_health["value"]
+def claude_status(refresh=True):
+    """`claude auth status`, cached for 30 seconds, one check at a time. With refresh=False
+    (callers without the key) only the cached value is returned and nothing is started."""
+    cached = _claude_health["value"]
+    if not refresh or (cached and time.time() - _claude_health["at"] < 30):
+        return cached or {"signed_in": None}
+    if not _claude_health_lock.acquire(blocking=False):
+        return cached or {"signed_in": None}
+    try:
+        return _claude_status_now()
+    finally:
+        _claude_health_lock.release()
+
+
+def _claude_status_now():
     if not shutil.which(CLAUDE_BIN):
         val = {"signed_in": False, "error": "Claude Code CLI not found"}
     else:
         try:
             p = subprocess.run([CLAUDE_BIN, "auth", "status", "--json"], capture_output=True, text=True,
-                               timeout=30, env=_claude_env())
+                               timeout=30, env=_claude_env(), cwd=_claude_workdir())
             st = json.loads(p.stdout or "{}")
             val = {"signed_in": bool(st.get("loggedIn", st.get("logged_in", p.returncode == 0))),
                    "auth_method": st.get("authMethod") or st.get("auth_method")}
@@ -701,6 +742,8 @@ def _reading(now):
         read_at = float(u["read_at"])
     except (KeyError, TypeError, ValueError):
         return None, None, "plan usage reading malformed (needs numeric used and read_at)"
+    if not (math.isfinite(used) and math.isfinite(read_at)):
+        return None, None, "plan usage reading malformed (used and read_at must be finite numbers)"
     if read_at > now + 300:
         return None, None, "plan usage reading is dated in the future (read_at must be Unix seconds)"
     if now - read_at > STALE_SECONDS:
@@ -745,8 +788,13 @@ def current_route(now=None):
         return want, why
 
 
+def _safe(v):
+    return re.sub(r"[^A-Za-z0-9._:/\[\]-]", "?", str(v))[:128] if v is not None else None
+
+
 def _record(model, status, t0, usage=None, err=None, route="plan"):
     u = usage or {}
+    model, err = _safe(model), _safe(err)
     rec = {"ts": time.time(), "provider": PROVIDER, "route": route, "model": model, "status": status,
            "ms": int((time.time() - t0) * 1000), "in": u.get("prompt_tokens", 0),
            "cached": (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
@@ -768,9 +816,10 @@ def complete(body, on_text, on_refusal, paid=False):
 
 
 def health(detail):
-    """(status, body). Without the connector key only {ok} is shown."""
+    """(status, body). Without the connector key only {ok} is shown and nothing is started
+    or changed: no CLI process, no route change, no route hook."""
     if PROVIDER == "claude":
-        st = claude_status()
+        st = claude_status(refresh=detail)
         ok = st.get("signed_in") is not False
         body = {"ok": ok, "provider": "claude", **st, "route": "plan"}
     else:
@@ -779,7 +828,11 @@ def health(detail):
             ok = "chatgpt.tokens.use.direct" in c.get("scopes", [])
         except UpstreamError:
             ok = False
-        route, why = current_route()
+        if detail:
+            route, why = current_route()
+        else:
+            r = _load(ROUTE_FILE, {})
+            route, why = (r.get("route", "plan"), r.get("why")) if isinstance(r, dict) else ("plan", None)
         body = {"ok": ok, "provider": "chatgpt", "route": route, "why": why, "paid_ready": bool(PAID_KEY)}
     return (200 if body["ok"] else 503), (body if detail else {"ok": body["ok"]})
 
@@ -787,16 +840,37 @@ def health(detail):
 # ================================================================ HTTP server
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = 60  # seconds to receive a request; stops idle connections holding threads
+    timeout = 60  # per read; the whole request must also arrive within READ_SECONDS
+
+    def setup(self):
+        super().setup()
+        self._deadline = threading.Timer(READ_SECONDS, self._too_slow)
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    def _too_slow(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _arrived(self):
+        self._deadline.cancel()
+
+    def finish(self):
+        self._deadline.cancel()
+        super().finish()
 
     def log_message(self, *a):
         pass
 
     def _json(self, status, obj):
         data = json.dumps(obj).encode()
+        self.close_connection = True  # one request per connection
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -805,6 +879,7 @@ class Handler(BaseHTTPRequestHandler):
         return bool(KEY) and hmac.compare_digest(got, ("Bearer " + KEY).encode())
 
     def do_GET(self):
+        self._arrived()
         if self.path == "/health":
             try:
                 status, obj = health(self._authorised())
@@ -828,6 +903,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": {"message": "bad key", "type": "auth"}})
         if self.path.rstrip("/") != "/v1/chat/completions":
             return self._json(404, {"error": {"message": "only /v1/chat/completions is served"}})
+        if self.headers.get("Transfer-Encoding"):
+            self._arrived()
+            return self._json(400, {"error": {"message": "Transfer-Encoding is not supported; send Content-Length",
+                                              "type": "invalid_request_error"}})
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
@@ -836,10 +915,15 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._json(413, {"error": {"message": "request body too large", "type": "invalid_request_error"}})
         try:
-            body = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+        finally:
+            self._arrived()
+        try:
+            body = json.loads(raw)
             validate(body)
-        except ValueError as e:
-            return self._json(400, {"error": {"message": str(e)[:300] or "body is not valid JSON",
+        except (ValueError, RecursionError) as e:
+            msg = str(e)[:300] if isinstance(e, ValueError) and not isinstance(e, json.JSONDecodeError) else ""
+            return self._json(400, {"error": {"message": msg or "body is not valid JSON",
                                               "type": "invalid_request_error"}})
         model = body.get("model", "?")
         try:
@@ -854,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             res = complete(body, lambda _t: None, lambda _t: None, paid)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
-            _record(model, 400, t0, err=str(e)[:200], route=route)
+            _record(model, 400, t0, err="invalid_request", route=route)
             return self._json(400, {"error": {"message": str(e)[:300], "type": "invalid_request_error"}})
         except UpstreamError as e:
             _record(model, e.status, t0, err=(e.payload.get("error") or {}).get("code"), route=route)
@@ -912,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             res = complete(body, on_text, on_refusal, paid)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
-            _record(model, 400, t0, err=str(e)[:200], route=route)
+            _record(model, 400, t0, err="invalid_request", route=route)
             return fail(400, {"error": {"message": str(e)[:300], "type": "invalid_request_error"}})
         except UpstreamError as e:
             _record(model, e.status, t0, err=(e.payload.get("error") or {}).get("code"), route=route)
@@ -921,16 +1005,53 @@ class Handler(BaseHTTPRequestHandler):
             _record(model, 502, t0, err=type(e).__name__, route=route)
             return fail(502, {"error": {"message": "connector failure: %s" % type(e).__name__,
                                         "type": "upstream_error"}})
-        begin()
-        for i, c in enumerate(res["calls"]):
-            chunk({"tool_calls": [dict(c, index=i)]})
-        chunk({}, finish=res["finish"])
-        if (body.get("stream_options") or {}).get("include_usage"):
-            chunk(None, usage=res["usage"])
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
-        self.close_connection = True
+        try:
+            begin()
+            for i, c in enumerate(res["calls"]):
+                chunk({"tool_calls": [dict(c, index=i)]})
+            chunk({}, finish=res["finish"])
+            if (body.get("stream_options") or {}).get("include_usage"):
+                chunk(None, usage=res["usage"])
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except OSError:
+            _record(model, 499, t0, err="client_gone", route=route)
+            return
+        finally:
+            self.close_connection = True
         _record(model, 200, t0, res["usage"], route=route)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, *a, **k):
+        self._slots = threading.BoundedSemaphore(max(1, MAX_CONNECTIONS))
+        super().__init__(*a, **k)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def handle_error(self, request, client_address):
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            log.info("client connection closed early: %s", type(exc).__name__)
+        else:
+            log.error("request failed: %s", type(exc).__name__)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def main():
@@ -938,6 +1059,7 @@ def main():
         raise SystemExit("CONNECTOR_PROVIDER must be chatgpt or claude")
     if len(KEY) < 16:
         raise SystemExit("set CONNECTOR_KEY to a long random value: callers send it as their API key")
+    _check_upstream(UPSTREAM)
     os.umask(0o077)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     os.chmod(HOME, 0o700)
@@ -945,7 +1067,7 @@ def main():
         raise SystemExit("not signed in: run `python3 signin.py start` first")
     host, port = os.environ.get("CONNECTOR_BIND", "127.0.0.1"), int(os.environ.get("CONNECTOR_PORT", "8787"))
     log.info("plan-connector (%s) listening on %s:%s", PROVIDER, host, port)
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    Server((host, port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

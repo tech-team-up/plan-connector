@@ -25,7 +25,8 @@ if log:
                             "system": open(sysfile).read() if sysfile else None,
                             "system_mode": oct(os.stat(sysfile).st_mode & 0o777) if sysfile else None,
                             "cwd": os.getcwd(), "api_key_seen": "ANTHROPIC_API_KEY" in os.environ,
-                            "bedrock_seen": "CLAUDE_CODE_USE_BEDROCK" in os.environ}) + "\n")
+                            "bedrock_seen": "CLAUDE_CODE_USE_BEDROCK" in os.environ,
+                            "other_seen": [k for k in ("ANTHROPIC_BASE_URL", "GITHUB_TOKEN") if k in os.environ]}) + "\n")
 if argv[:2] == ["auth", "status"]:
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"})); sys.exit(0)
 mode = os.environ.get("FAKE_CLAUDE_MODE", "text")
@@ -60,7 +61,7 @@ def fake_claude():
 class Saved:
     """Restore the module globals a test changes."""
     NAMES = ("PROVIDER", "KEY", "HOME", "CREDS", "LOCK", "STATS", "CLAUDE_BIN", "SWITCH_AT_USED", "PAID_KEY",
-             "METER_FILE", "ROUTE_FILE", "ROUTE_HOOK", "access_token", "complete")
+             "METER_FILE", "ROUTE_FILE", "ROUTE_HOOK", "access_token", "complete", "_open", "CLI_ENV_KEEP")
 
     def setUp(self):
         self._saved = {n: getattr(c, n) for n in self.NAMES}
@@ -68,11 +69,13 @@ class Saved:
         c.HOME = self.d
         c.CREDS, c.LOCK = os.path.join(self.d, "creds.json"), os.path.join(self.d, "refresh.lock")
         c.STATS = os.path.join(self.d, "usage.jsonl")
+        c.CLI_ENV_KEEP = c.CLI_ENV_KEEP | {"FAKE_CLAUDE_MODE", "FAKE_CLAUDE_LOG"}  # the fake CLI test hooks only
 
     def tearDown(self):
         for n, v in self._saved.items():
             setattr(c, n, v)
-        for k in ("FAKE_CLAUDE_MODE", "FAKE_CLAUDE_LOG", "ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"):
+        for k in ("FAKE_CLAUDE_MODE", "FAKE_CLAUDE_LOG", "ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK",
+                  "ANTHROPIC_BASE_URL", "GITHUB_TOKEN"):
             os.environ.pop(k, None)
         shutil.rmtree(self.d, ignore_errors=True)
 
@@ -126,12 +129,8 @@ class Translate(Saved, unittest.TestCase):
                 c.validate(bad)
 
     def run_stream(self, lines, paid=False):
-        orig = c.urllib.request.urlopen
-        c.urllib.request.urlopen = lambda *a, **k: FakeStream(lines)
-        try:
-            return c.call_responses({"x": 1}, lambda e: None, paid)
-        finally:
-            c.urllib.request.urlopen = orig
+        c._open = lambda *a, **k: FakeStream(lines)
+        return c.call_responses({"x": 1}, lambda e: None, paid)
 
     def test_result_usage_and_refusal(self):
         c.access_token = lambda **k: "t"
@@ -186,17 +185,61 @@ class Translate(Saved, unittest.TestCase):
 
             def read(self, *a):
                 return b'{"error": "refresh_token_reused"}'
-        orig = c.urllib.request.urlopen
-
         def boom(*a, **k):
             raise E()
-        c.urllib.request.urlopen = boom
+        c._open = boom
+        with self.assertRaises(c.UpstreamError) as cm:
+            c.access_token()
+        self.assertEqual(cm.exception.status, 503)
+
+    def test_redirects_are_never_followed_with_a_token(self):
+        import http.server
+        got = []
+
+        class Other(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                got.append(self.headers.get("Authorization"))
+                self.send_response(200); self.end_headers()
+            do_POST = do_GET
+
+            def log_message(self, *a):
+                pass
+
+        class Redir(Other):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/x" % other.server_address[1])
+                self.end_headers()
+        other = http.server.HTTPServer(("127.0.0.1", 0), Other)
+        redir = http.server.HTTPServer(("127.0.0.1", 0), Redir)
+        for srv in (other, redir):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        orig = c.UPSTREAM
+        c.UPSTREAM = "http://127.0.0.1:%d/v1/responses" % redir.server_address[1]
+        c.access_token = lambda **k: "PLAN-TOKEN"
         try:
-            with self.assertRaises(c.UpstreamError) as cm:
-                c.access_token()
-            self.assertEqual(cm.exception.status, 503)
+            with self.assertRaises(c.UpstreamError):
+                c.call_responses({"x": 1}, lambda e: None)
+            with self.assertRaises(c.UpstreamError):
+                c.call_responses({"x": 1}, lambda e: None, paid=True)
         finally:
-            c.urllib.request.urlopen = orig
+            c.UPSTREAM = orig
+            for srv in (other, redir):
+                srv.shutdown(); srv.server_close()
+        self.assertEqual(got, [], "the token must never follow a redirect")
+
+    def test_upstream_must_be_https(self):
+        c._check_upstream("https://api.openai.com/v1/responses")
+        c._check_upstream("http://127.0.0.1:9/x")
+        with self.assertRaises(SystemExit):
+            c._check_upstream("http://example.com/v1/responses")
+
+    def test_model_names_cannot_carry_newlines_or_flags(self):
+        for bad in ("gpt-x\n", "-x", "m --tools Bash", "a=b"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                c.validate({"model": bad, "messages": [{"role": "user", "content": "x"}]})
+        with self.assertRaises(ValueError):
+            c.validate({"model": "m", "messages": [{"role": "user", "content": "x"}], "stream_options": "yes"})
 
     def test_private_files(self):
         c._write_private(os.path.join(self.d, "x.json"), {"a": 1})
@@ -213,6 +256,8 @@ class ClaudeRoute(Saved, unittest.TestCase):
         os.environ["FAKE_CLAUDE_LOG"] = self.log
         os.environ["ANTHROPIC_API_KEY"] = "must-not-reach-the-cli"
         os.environ["CLAUDE_CODE_USE_BEDROCK"] = "1"
+        os.environ["ANTHROPIC_BASE_URL"] = "http://example.invalid"
+        os.environ["GITHUB_TOKEN"] = "unrelated-secret"
 
     def last_call(self):
         with open(self.log) as f:
@@ -249,6 +294,7 @@ class ClaudeRoute(Saved, unittest.TestCase):
         self.assertEqual(call["stdin"], "hi")
         self.assertFalse(call["api_key_seen"], "an API key in the environment must not reach the CLI")
         self.assertFalse(call["bedrock_seen"], "cloud provider switches must not reach the CLI")
+        self.assertEqual(call["other_seen"], [], "only an allowlist of variables may reach the CLI")
 
     def test_json_schema(self):
         schema = {"type": "object", "properties": {"facts": {"type": "array"}}}
@@ -292,6 +338,12 @@ class ClaudeRoute(Saved, unittest.TestCase):
                                         "tools": tools, "tool_choice": "none"})
         self.assertEqual(res["text"], "plain answer")
         self.assertNotIn("--json-schema", self.last_call()["argv"])
+
+    def test_cli_error_text_is_not_sent_to_the_caller(self):
+        os.environ["FAKE_CLAUDE_MODE"] = "garbage"
+        with self.assertRaises(c.UpstreamError) as cm:
+            c.claude_complete({"model": "m", "messages": [{"role": "user", "content": "x"}]}, lambda t: None)
+        self.assertNotIn("not json", json.dumps(cm.exception.payload))
 
     def test_error_statuses(self):
         for mode, want in (("limit", 429), ("overloaded", 503), ("garbage", 502)):
@@ -341,6 +393,11 @@ class MeterSwitch(Saved, unittest.TestCase):
         self.reading("n/a"); self.assertEqual(c.current_route()[0], "paid")          # not a number
         self.reading(10, read_at=time.time() * 1000); self.assertEqual(c.current_route()[0], "paid")  # milliseconds
         self.reading(10, reset=None); self.assertEqual(c.current_route()[0], "paid")  # no reset_at
+        for used, read_at in (("NaN", None), (10, "NaN"), ("-inf", None), ("inf", None)):
+            with open(c.METER_FILE, "w") as f:
+                f.write('{"used": %s, "reset_at": 1, "read_at": %s}' % (
+                    used if used != "NaN" else "NaN", read_at if read_at else time.time()))
+            self.assertEqual(c.current_route()[0], "paid", (used, read_at))
         self.reading(10); self.assertEqual(c.current_route()[0], "plan")
 
     def test_no_paid_key_or_claude_never_switches(self):
@@ -374,11 +431,16 @@ class Server(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.saved = {n: getattr(c, n) for n in Saved.NAMES}
+        cls.saved_read = c.READ_SECONDS
+        c.READ_SECONDS = 2
         cls.d = tempfile.mkdtemp()
-        cls.bin, _ = fake_claude()
+        cls.bin, cls.log = fake_claude()
+        os.environ["FAKE_CLAUDE_LOG"] = cls.log
         c.CLAUDE_BIN, c.PROVIDER, c.KEY, c.HOME = cls.bin, "claude", "test-key-0123456789", cls.d
         c.STATS = os.path.join(cls.d, "usage.jsonl")
-        cls.httpd = c.ThreadingHTTPServer(("127.0.0.1", 0), c.Handler)
+        c._claude_health.update(at=0.0, value=None)
+        c.CLI_ENV_KEEP = c.CLI_ENV_KEEP | {"FAKE_CLAUDE_MODE", "FAKE_CLAUDE_LOG"}
+        cls.httpd = c.Server(("127.0.0.1", 0), c.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
 
@@ -388,6 +450,8 @@ class Server(unittest.TestCase):
         cls.httpd.server_close()
         for n, v in cls.saved.items():
             setattr(c, n, v)
+        c.READ_SECONDS = cls.saved_read
+        os.environ.pop("FAKE_CLAUDE_LOG", None)
         shutil.rmtree(cls.d, ignore_errors=True)
 
     def tearDown(self):
@@ -422,9 +486,45 @@ class Server(unittest.TestCase):
         self.assertIn(b" 413 ", s.recv(200))
         s.close()
 
+    def test_health_without_the_key_starts_nothing(self):
+        c._claude_health.update(at=0.0, value=None)
+        before = open(self.log).read().count('"auth"') if os.path.exists(self.log) else 0
+        for _ in range(5):
+            with urllib.request.urlopen("http://127.0.0.1:%d/health" % self.port, timeout=30) as r:
+                self.assertEqual(set(json.loads(r.read())), {"ok"})
+        after = open(self.log).read().count('"auth"') if os.path.exists(self.log) else 0
+        self.assertEqual(before, after, "an unauthenticated /health must not start the CLI")
+
+    def test_slow_request_is_cut_off(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\n")
+        t0 = time.time()
+        data = b""
+        try:
+            while time.time() - t0 < 8:
+                s.sendall(b"X")
+                time.sleep(0.5)
+        except OSError:
+            pass
+        try:
+            data = s.recv(100)
+        except OSError:
+            pass
+        s.close()
+        self.assertLess(time.time() - t0, 7.5, "a dribbling request must be cut off after READ_SECONDS")
+        self.assertEqual(data, b"")
+
+    def test_transfer_encoding_and_deep_json_are_400(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test-key-0123456789\r\n"
+                  b"Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}")
+        self.assertIn(b" 400 ", s.recv(200))
+        s.close()
+        self.assertEqual(self.status_of(None, raw=b"[" * 200000), 400)
+
     def test_health_shows_detail_only_with_the_key(self):
         with urllib.request.urlopen("http://127.0.0.1:%d/health" % self.port, timeout=30) as r:
-            self.assertEqual(json.loads(r.read()), {"ok": True})
+            self.assertEqual(set(json.loads(r.read())), {"ok"})
         req = urllib.request.Request("http://127.0.0.1:%d/health" % self.port,
                                      headers={"Authorization": "Bearer test-key-0123456789"})
         with urllib.request.urlopen(req, timeout=30) as r:

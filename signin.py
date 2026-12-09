@@ -2,7 +2,8 @@
 """Sign in with ChatGPT (ChatGPT plan usage, open-source flow) for plan-connector.
 
   python3 signin.py start     print the sign-in URL and save the pending attempt (valid 10 minutes)
-  python3 signin.py finish    then paste the full 127.0.0.1:1455 address from the browser when asked;
+  python3 signin.py finish    then paste the full 127.0.0.1:1455 address from the browser when asked
+                              (it is read from the prompt, never the command line, so it stays out of history);
                               exchanges the code, checks the ID token (signature, issuer, audience,
                               nonce, expiry) and the plan-usage scope, then writes creds.json (0600)
   python3 signin.py status    show the signed-in account (no secrets)
@@ -34,19 +35,30 @@ def write_private(name, data):
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     os.chmod(HOME, 0o700)
     fd, tmp = tempfile.mkstemp(dir=HOME, prefix=".tmp-")
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, p(name))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, p(name))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
-def write_creds(data):
-    """Write creds.json under the connector's refresh lock, so a running connector never
-    overwrites a fresh sign-in with an older token set."""
-    os.makedirs(HOME, mode=0o700, exist_ok=True)
-    with open(p("refresh.lock"), "a") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        write_private("creds.json", data)
+class creds_lock:
+    """The connector's refresh lock. Hold it across any read-modify-write of creds.json so a
+    running connector and this script never overwrite each other's tokens."""
+    def __enter__(self):
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        self.f = open(p("refresh.lock"), "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        self.f.close()
 
 
 def read(name):
@@ -127,11 +139,19 @@ def start():
     print("\nThen run: python3 signin.py finish  (it asks for the 127.0.0.1:1455 address from the browser)")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused (%s)" % code, headers, fp)
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
 def post_form(url, form):
     req = urllib.request.Request(url, data=urllib.parse.urlencode(form).encode(),
                                  headers={"Content-Type": "application/x-www-form-urlencoded"})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with _opener.open(req, timeout=60) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         body = e.read()
@@ -179,16 +199,19 @@ def finish(callback=None):
               "nonce": claims.get("nonce") == pend["nonce"], "exp": claims.get("exp", 0) > time.time()}
     if not all(checks.values()):
         sys.exit("ID token checks failed: %s" % checks)
+    lock = creds_lock().__enter__()
     if os.path.exists(p("creds.json")):
         old = read("creds.json")
         if old.get("subject") and old["subject"] != claims["sub"]:
+            lock.__exit__()
             sys.exit("this is a different ChatGPT account from the saved one: move creds.json aside first")
-    write_creds({
+    write_private("creds.json", {
         "email": claims.get("email"), "issuer": claims["iss"], "subject": claims["sub"],
         "client_id": client_id, "ext_agent_host_id": host_id(), "id_token": tok["id_token"],
         "access_token": tok["access_token"], "refresh_token": tok.get("refresh_token"),
         "token_type": tok.get("token_type", "Bearer"), "expires_in": tok.get("expires_in"),
         "scopes": scopes, "saved_at": time.time()})
+    lock.__exit__()
     os.remove(p("pending.json"))
     print("signed in:", claims.get("email"), "| scopes:", " ".join(sorted(scopes)))
 
@@ -197,6 +220,16 @@ def signout():
     """Revoke the renewable session at OpenAI, then clear tokens (keeping the client and host IDs)."""
     if not os.path.exists(p("creds.json")):
         sys.exit("not signed in")
+    with creds_lock():
+        confirmed = _signout_locked()
+    if confirmed:
+        print("signed out: the session was revoked at OpenAI and the tokens cleared here")
+    else:
+        print("tokens cleared here, but OpenAI did not confirm the revocation. To be sure, disconnect "
+              "the app in ChatGPT Settings (https://chatgpt.com/settings/usage).")
+
+
+def _signout_locked():
     c = read("creds.json")
     confirmed = False
     if c.get("refresh_token"):
@@ -219,12 +252,8 @@ def signout():
     for k in ("access_token", "refresh_token", "id_token", "expires_in", "saved_at"):
         c.pop(k, None)
     c["scopes"] = []
-    write_creds(c)
-    if confirmed:
-        print("signed out: the session was revoked at OpenAI and the tokens cleared here")
-    else:
-        print("tokens cleared here, but OpenAI did not confirm the revocation. To be sure, disconnect "
-              "the app in ChatGPT Settings (https://chatgpt.com/settings/usage).")
+    write_private("creds.json", c)
+    return confirmed
 
 
 def status():
@@ -239,8 +268,7 @@ def status():
 
 
 if __name__ == "__main__":
-    cmds = {"start": start, "finish": lambda: finish(sys.argv[2] if len(sys.argv) > 2 else None),
-            "status": status, "signout": signout}
+    cmds = {"start": start, "finish": finish, "status": status, "signout": signout}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
     cmds[sys.argv[1]]()

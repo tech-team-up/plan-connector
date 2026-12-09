@@ -92,7 +92,9 @@ How it runs each request
 - Function calling and JSON output go through Claude Code's structured output (`--json-schema`), so apps that use tools or `response_format` work.
 - Claude Code always adds a short environment note (working folder, date, model and the signed-in account's email address). It can't be switched off when a custom system prompt is used, so the connector tells the model to ignore it. In our tests, a `CLAUDE.md` file in a parent folder and the user's own `~/.claude/CLAUDE.md` did not reach the model.
 - Each request has a few seconds of start-up cost. `CONNECTOR_CLAUDE_CONCURRENCY` (default 4) limits how many run at once.
-- `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the cloud-provider switches are removed from the CLI's environment, so requests use your plan sign-in and never bill an API key or cloud account by surprise.
+- The CLI gets a short allowlist of environment variables (path, home, locale, proxy and certificate settings, and Claude Code's own sign-in settings). API keys, other providers' switches, a different Anthropic endpoint and anything else in the connector's environment never reach it, so requests use your plan sign-in and nothing else gets billed.
+- Claude Code always puts the signed-in account's email address and the working folder path in front of the model. The connector asks the model never to repeat them, but anyone who controls the prompts (people using your app, say) could try to coax them out. If that matters, run the connector as a user whose name and email you don't mind showing, and keep the Claude route for apps only you use.
+- The tool and JSON schemas your app sends go on the CLI's command line, so other users on the same machine can see them in the process list. The system prompt and messages don't.
 
 ## Configuration
 
@@ -104,6 +106,8 @@ How it runs each request
 | `CONNECTOR_HOME` | `~/.config/plan-connector` | Sign-in files, request log and route state. The folder is set to 0700 and files to 0600. |
 | `CONNECTOR_TIMEOUT` | `300` | Seconds per request |
 | `CONNECTOR_MAX_BODY_BYTES` | `10485760` | Largest request accepted |
+| `CONNECTOR_READ_SECONDS` | `30` | A request must arrive in full within this time, or the connection is closed |
+| `CONNECTOR_MAX_CONNECTIONS` | `64` | Connections handled at once. Extra ones get a 503. |
 | `CONNECTOR_STATS_FILE` | `$CONNECTOR_HOME/usage.jsonl` | One line per request with the model, status, time taken and token counts. Never prompts or replies. |
 | `CONNECTOR_CLAUDE_BIN` | `claude` | Path to the Claude Code CLI |
 | `CONNECTOR_CLAUDE_CONCURRENCY` | `4` | Claude runs allowed at once |
@@ -160,7 +164,7 @@ The Claude provider needs the `claude` CLI and its sign-in, so the simplest setu
 - `reasoning_effort` (mapped to Claude Code's effort levels on the Claude route)
 - images in user messages, on the ChatGPT route only
 - `GET /v1/models` lists your plan's models on the ChatGPT route (an empty list on the Claude route)
-- `GET /health` answers `{"ok": true}` or `false` to anyone, and with the key also shows the provider, sign-in state and current route
+- `GET /health` answers `{"ok": true}` or `false` to anyone without doing any work, and with the key also checks and shows the provider, sign-in state and current route
 
 Sampling settings such as `temperature`, `max_tokens`, `stop` and `parallel_tool_calls` are accepted and ignored, because neither plan route takes them. `n` must be 1. Any request field it doesn't recognise gets a 400, so nothing is dropped without you knowing.
 
@@ -170,6 +174,7 @@ Errors keep their meaning. A usage limit is 429, a sign-in that needs redoing is
 
 - Keep `CONNECTOR_KEY` secret and long. Anyone with it can spend your plan.
 - Keep the port on localhost or a private network. Never expose it publicly.
+- The connector never follows a redirect on a call that carries your sign-in or API key, and `CONNECTOR_UPSTREAM` must be https.
 - Sign-in files live in `CONNECTOR_HOME` with owner-only permissions. Don't commit them, copy them to other people or bake them into an image.
 - One person's plan, one person's use. Sharing a plan through this connector breaks both companies' terms.
 - If you think a ChatGPT sign-in has leaked, disconnect the app in [ChatGPT Settings](https://chatgpt.com/settings/usage) as well as running `signin.py signout`.
