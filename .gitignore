@@ -1,0 +1,11 @@
+# sign-in files and runtime state never belong in git
+creds.json
+pending.json
+host.json
+route.json
+plan-usage.json
+usage.jsonl
+*.env
+.env*
+__pycache__/
+.venv/

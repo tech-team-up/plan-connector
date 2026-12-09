@@ -1,0 +1,34 @@
+# Example: plan-connector (ChatGPT provider) on the same Docker network as your app.
+#
+# 1. Sign in on the host:   CONNECTOR_HOME=./data python3 signin.py start   (then: finish)
+# 2. Start it:              CONNECTOR_KEY=<long random key> UID=$(id -u) GID=$(id -g) \
+#                           docker compose -f docker-compose.example.yml up -d
+# 3. In your app use        http://plan-connector:8787/v1  with the same key.
+services:
+  plan-connector:
+    image: python:3.12-slim
+    command: ["python", "/app/connector.py"]
+    restart: unless-stopped
+    user: "${UID:-1000}:${GID:-1000}"   # your own user, so ./data stays yours
+    environment:
+      CONNECTOR_PROVIDER: chatgpt
+      CONNECTOR_HOME: /data
+      CONNECTOR_BIND: 0.0.0.0           # inside the container only; nothing is published
+      CONNECTOR_PORT: "8787"
+      CONNECTOR_KEY: ${CONNECTOR_KEY:?set CONNECTOR_KEY}
+    volumes:
+      - "./connector.py:/app/connector.py:ro"
+      - "./data:/data"
+    networks: [app]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    # To reach it from the host as well, publish it on loopback only:
+    # ports: ["127.0.0.1:8787:8787"]
+
+networks:
+  app:
+    external: true
+    name: my-app_default   # your app's Docker network (see: docker network ls)
